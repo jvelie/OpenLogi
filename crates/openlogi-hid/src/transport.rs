@@ -345,18 +345,24 @@ impl CenturionBridge {
     /// `buf` holds the headset's unwrapped answer, or from the receiver itself.
     ///
     /// A receiver error naming the bridge (measured: `FF 03 1D 0B` while the
-    /// headset is off) is answered as the HID++ 1.0 resource error a receiver
-    /// gives for a paired device it cannot reach, addressed to the pending
-    /// request. Only the protocol ping recognises that reply, so a ping fails
-    /// at once instead of waiting out its timeout; a HID++ 2.0 feature call
-    /// ignores it and still times out. With requests overlapping, the error
-    /// goes to the latest one.
+    /// headset is off) says the pending request never reached the headset,
+    /// without naming it. It is answered for the pending request in the form
+    /// that request recognises:
+    ///
+    /// - the protocol ping (root, function 1) gets the HID++ 1.0 resource
+    ///   error a receiver gives for a paired device it cannot reach;
+    /// - any other request gets HID++ 2.0 `LogitechInternal`, which headset
+    ///   dongles answer for a headset that is off (see `AdcMeasurement`).
+    ///
+    /// Either way it fails at once instead of waiting out its timeout. With
+    /// requests overlapping, the error goes to the latest one.
     pub(crate) fn normalize(&self, buf: &mut [u8], bridged: bool) -> usize {
         const BRIDGE_INDEX: u8 = 0x03;
         const BRIDGE_SEND: u8 = 0x1d;
         const HIDPP20_ERROR: u8 = 0xff;
         const HIDPP10_ERROR: u8 = hidpp::protocol::v10::MessageType::Error as u8;
         const RESOURCE_ERROR: u8 = hidpp::protocol::v10::ErrorType::ResourceError as u8;
+        const LOGITECH_INTERNAL: u8 = hidpp::protocol::v20::ErrorType::LogitechInternal as u8;
         if bridged {
             normalize_centurion_reply(buf);
             return hidpp::channel::LONG_REPORT_LENGTH;
@@ -365,6 +371,12 @@ impl CenturionBridge {
             && buf.len() >= hidpp::channel::SHORT_REPORT_LENGTH
         {
             let [index, function] = self.pending.load(Ordering::Relaxed).to_be_bytes();
+            let is_ping = index == 0x00 && function >> 4 == 1;
+            if !is_ping && buf.len() >= hidpp::channel::LONG_REPORT_LENGTH {
+                buf[2..6].copy_from_slice(&[HIDPP20_ERROR, index, function, LOGITECH_INTERNAL]);
+                buf[6..].fill(0);
+                return hidpp::channel::LONG_REPORT_LENGTH;
+            }
             buf[..7].copy_from_slice(&[
                 hidpp::channel::SHORT_REPORT_ID,
                 0xff,

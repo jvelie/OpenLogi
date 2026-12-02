@@ -272,6 +272,7 @@ async fn probe_or_reuse_registered(
                 Refreshed::Answered(Some(probed)) => probed,
                 Refreshed::Answered(None) => return (c.probe.clone(), seen(id)),
                 Refreshed::Unreachable => return (unreachable_stand_in(c), seen(id)),
+                Refreshed::Unlinked => return (unlinked_stand_in(c), seen(id)),
             },
         };
         let (mut fresh, battery, events) = probed;
@@ -358,6 +359,16 @@ async fn probe_or_reuse_registered(
 fn unreachable_stand_in(cached: &Cached) -> ProbedFeatures {
     let mut last_known = cached.probe.clone();
     last_known.refresh = Refresh::Failed;
+    last_known
+}
+
+/// The last-known data standing in for a known direct device whose dongle
+/// answered its refresh ping as unreachable. The answer is live, so it stays
+/// [`Refresh::Answered`]; the device is unlinked and its battery unknown.
+fn unlinked_stand_in(cached: &Cached) -> ProbedFeatures {
+    let mut last_known = cached.probe.clone();
+    last_known.unlinked = true;
+    last_known.battery = None;
     last_known
 }
 

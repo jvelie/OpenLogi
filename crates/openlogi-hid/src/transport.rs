@@ -310,20 +310,28 @@ impl CenturionBridge {
         Ok(frame)
     }
 
-    /// Turn an unwrapped reply in `buf` into HID++ and return its report
-    /// length.
+    /// Turn a reply in `buf` into HID++ and return its report length.
+    /// `bridged` says whether the reply came back through the bridge, so
+    /// `buf` holds the headset's unwrapped answer, or from the receiver itself.
     ///
-    /// A bridge error (measured: code `0x0B` while the headset is off) is
-    /// answered as the HID++ 1.0 resource error a receiver gives for a paired
-    /// device it cannot reach, addressed to the pending request. Without it
-    /// the request would wait out its full timeout. With requests overlapping,
-    /// the error goes to the latest one and the others time out as before.
-    pub(crate) fn normalize(&self, buf: &mut [u8]) -> usize {
+    /// A receiver error naming the bridge (measured: `FF 03 1D 0B` while the
+    /// headset is off) is answered as the HID++ 1.0 resource error a receiver
+    /// gives for a paired device it cannot reach, addressed to the pending
+    /// request. Only the protocol ping recognises that reply, so a ping fails
+    /// at once instead of waiting out its timeout; a HID++ 2.0 feature call
+    /// ignores it and still times out. With requests overlapping, the error
+    /// goes to the latest one.
+    pub(crate) fn normalize(&self, buf: &mut [u8], bridged: bool) -> usize {
         const BRIDGE_INDEX: u8 = 0x03;
-        const HIDPP10_ERROR: u8 = 0x8f;
-        const RESOURCE_ERROR: u8 = 0x09;
-        if let [_, _, 0xff, BRIDGE_INDEX, function, ..] = buf
-            && *function >> 4 == 1
+        const BRIDGE_SEND: u8 = 0x1d;
+        const HIDPP20_ERROR: u8 = 0xff;
+        const HIDPP10_ERROR: u8 = hidpp::protocol::v10::MessageType::Error as u8;
+        const RESOURCE_ERROR: u8 = hidpp::protocol::v10::ErrorType::ResourceError as u8;
+        if bridged {
+            normalize_centurion_reply(buf);
+            return hidpp::channel::LONG_REPORT_LENGTH;
+        }
+        if let [_, _, HIDPP20_ERROR, BRIDGE_INDEX, BRIDGE_SEND, ..] = buf
             && buf.len() >= hidpp::channel::SHORT_REPORT_LENGTH
         {
             let [index, function] = self.pending.load(Ordering::Relaxed).to_be_bytes();
@@ -339,7 +347,6 @@ impl CenturionBridge {
             buf[7..].fill(0);
             return hidpp::channel::SHORT_REPORT_LENGTH;
         }
-        normalize_centurion_reply(buf);
         hidpp::channel::LONG_REPORT_LENGTH
     }
 }
@@ -347,20 +354,21 @@ impl CenturionBridge {
 /// Rewrite the PRO X 2 headset's Centurion dialect of the root and
 /// FeatureSet replies into HID++ 2.0, in a report [`centurion_frame`]'s reply
 /// was unwrapped into (`[report id, device index, feature index, function,
-/// params..]`). All three differences were measured on a PRO X 2 LIGHTSPEED;
-/// no spec covers them.
+/// params..]`). All three differences were reverse-engineered from one PRO X
+/// 2 LIGHTSPEED; no spec covers them. The `0x05` rewrite also turns a genuine
+/// internal error on a root lookup into "feature absent".
 ///
 /// - Root `getFeature` (`0x00`, function 0) for an absent feature ID answers
 ///   error `0x05` (`LogitechInternal`) instead of feature index 0. Left as
 ///   is, every probe for an optional feature reads as a hard failure.
-/// - FeatureSet (always at index 1 on this headset) `getCount` (function 0)
+/// - FeatureSet (measured at index 1 on one PRO X 2) `getCount` (function 0)
 ///   counts the root too, one more than HID++ 2.0, whose count excludes it.
 /// - FeatureSet `getFeatureId` (function 1) answers with an entry count and
 ///   then every entry from the requested index on, four bytes each, where
 ///   HID++ 2.0 answers with the requested entry alone.
 pub(crate) fn normalize_centurion_reply(buf: &mut [u8]) {
     const ERROR_FEATURE: u8 = 0xff;
-    const LOGITECH_INTERNAL: u8 = 0x05;
+    const LOGITECH_INTERNAL: u8 = hidpp::protocol::v20::ErrorType::LogitechInternal as u8;
     const FEATURE_SET_INDEX: u8 = 0x01;
     match buf {
         [
@@ -912,14 +920,9 @@ impl RawHidChannel for AsyncHidChannel {
                     {
                         continue;
                     }
-                    let hidpp_payload = if payload.len() >= 7
-                        && payload[0] == 0x03
-                        && (payload[1] & 0xf0) == 0x10
-                    {
-                        &payload[5..]
-                    } else {
-                        payload
-                    };
+                    let bridged =
+                        payload.len() >= 7 && payload[0] == 0x03 && (payload[1] & 0xf0) == 0x10;
+                    let hidpp_payload = if bridged { &payload[5..] } else { payload };
                     let copy_len = hidpp_payload.len().min(buf.len().saturating_sub(2));
                     if buf.len() < 2 {
                         return Err("HID++ destination buffer too small".into());
@@ -928,7 +931,7 @@ impl RawHidChannel for AsyncHidChannel {
                     buf[1] = 0xff;
                     buf[2..2 + copy_len].copy_from_slice(&hidpp_payload[..copy_len]);
                     buf[2 + copy_len..].fill(0);
-                    return Ok(self.centurion.normalize(buf));
+                    return Ok(self.centurion.normalize(buf, bridged));
                 }
             }
             r.read_input_report(buf).await

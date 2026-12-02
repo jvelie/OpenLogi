@@ -370,18 +370,15 @@ impl RawHidChannel for WindowsHidppChannel {
                 {
                     continue;
                 }
-                let hidpp_payload =
-                    if payload.len() >= 7 && payload[0] == 0x03 && (payload[1] & 0xf0) == 0x10 {
-                        &payload[5..]
-                    } else {
-                        payload
-                    };
+                let bridged =
+                    payload.len() >= 7 && payload[0] == 0x03 && (payload[1] & 0xf0) == 0x10;
+                let hidpp_payload = if bridged { &payload[5..] } else { payload };
                 let copy_len = hidpp_payload.len().min(buf.len().saturating_sub(2));
                 buf[0] = hidpp::channel::LONG_REPORT_ID;
                 buf[1] = 0xff;
                 buf[2..2 + copy_len].copy_from_slice(&hidpp_payload[..copy_len]);
                 buf[2 + copy_len..].fill(0);
-                return Ok(self.centurion.normalize(buf));
+                return Ok(self.centurion.normalize(buf, bridged));
             }
         }
         match reader.read_input_report(buf).await {

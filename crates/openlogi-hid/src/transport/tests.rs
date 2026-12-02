@@ -11,7 +11,7 @@ fn matches_usb_ble_and_keyboard_hidpp_collections() {
 }
 
 /// The MX Creative Keypad's only HID++ collection (0xff43 / 0x1a02) must make
-/// its node a candidate — without the table entry it is never opened.
+/// its node a candidate â€” without the table entry it is never opened.
 #[test]
 fn wired_keypad_collection_is_a_hidpp_candidate() {
     assert!(is_hidpp_candidate(0x046d, 0xc354, 0xff43, 0x1a02, false));
@@ -27,7 +27,7 @@ fn litra_ble_collection_is_not_a_hidpp_candidate() {
 
 #[test]
 fn only_ble_collection_is_long_only() {
-    assert!(is_long_only_collection(0xff43, 0x0202)); // BLE-direct → short-unsupported
+    assert!(is_long_only_collection(0xff43, 0x0202)); // BLE-direct â†’ short-unsupported
     assert!(!is_long_only_collection(0xff00, 0x0002)); // USB / receiver carries both reports
     assert!(!is_long_only_collection(0xff43, 0x0602)); // wired G-series keyboard carries both
     assert!(!is_long_only_collection(0xff43, 0x1a02)); // wired MX Creative Keypad carries both
@@ -147,4 +147,61 @@ fn granted_open_hint_names_the_exclusive_holders() {
 #[test]
 fn a_test_binary_is_not_the_agent() {
     assert!(!process_is_agent());
+}
+
+/// A root `getFeature(0x0104)` long report, as the `hidpp` channel writes it.
+const ROOT_GET_FEATURE_0104: [u8; 20] = [
+    0x11, 0xff, 0x00, 0x0a, 0x01, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+#[test]
+fn a_centurion_root_request_goes_through_the_bridge() {
+    let frame = centurion_frame(&ROOT_GET_FEATURE_0104).expect("fits a report");
+    // Bridge feature 0x03, function 1, then the bridged message: an empty
+    // byte, the headset's root (0x00), getFeature, and 0x0104 (the request's
+    // trailing zero parameters are carried too).
+    assert_eq!(&frame[..6], &[0x51, 0x18, 0x00, 0x03, 0x1d, 0x00]);
+    assert_eq!(frame[6], 0x13);
+    assert_eq!(&frame[7..12], &[0x00, 0x00, 0x0a, 0x01, 0x04]);
+}
+
+#[test]
+fn an_absent_feature_error_reads_as_feature_index_zero() {
+    let mut reply = [0_u8; 20];
+    reply[..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x00, 0x0a, 0x05]);
+    normalize_centurion_reply(&mut reply);
+    assert_eq!(&reply[..6], &[0x11, 0xff, 0x00, 0x0a, 0x00, 0x00]);
+    assert!(reply[6..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn another_feature_error_is_left_alone() {
+    let mut reply = [0_u8; 20];
+    // LogitechInternal from the sidetone feature, not from a root lookup.
+    reply[..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x07, 0x0a, 0x05]);
+    let before = reply;
+    normalize_centurion_reply(&mut reply);
+    assert_eq!(reply, before);
+}
+
+#[test]
+fn the_feature_set_count_excludes_the_root() {
+    let mut reply = [0_u8; 20];
+    reply[..5].copy_from_slice(&[0x11, 0xff, 0x01, 0x0a, 0x0a]);
+    normalize_centurion_reply(&mut reply);
+    assert_eq!(reply[4], 0x09);
+}
+
+#[test]
+fn a_feature_set_entry_list_reads_as_its_first_entry() {
+    // Measured: getFeatureId(4) answers six entries from index 4 on, starting
+    // with 0x0104 at version 2.
+    let mut reply = [0_u8; 20];
+    reply[..20].copy_from_slice(&[
+        0x11, 0xff, 0x01, 0x1a, 0x06, 0x01, 0x04, 0x00, 0x02, 0x01, 0x0a, 0x00, 0x05, 0x01, 0x08,
+        0x00, 0x01, 0x06, 0x04, 0x00,
+    ]);
+    normalize_centurion_reply(&mut reply);
+    assert_eq!(&reply[2..8], &[0x01, 0x1a, 0x01, 0x04, 0x00, 0x02]);
+    assert!(reply[8..].iter().all(|&b| b == 0));
 }

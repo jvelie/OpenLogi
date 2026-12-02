@@ -21,7 +21,7 @@ use super::{
 };
 use crate::SharedChannel;
 use crate::backend::HidBackend;
-use crate::channel::route::{DeviceRoute, PRO_X_2_PRODUCT_ID};
+use crate::channel::route::DeviceRoute;
 
 /// Read the sidetone level of the headset `route` reaches.
 pub async fn get_sidetone(
@@ -67,10 +67,6 @@ pub async fn set_sidetone_on(
     let control = open_sidetone_control(shared.channel(), index).await?;
     write(&control, index, level).await
 }
-
-/// Behind the PRO X 2's Centurion bridge, `0x0604` sits at this fixed
-/// feature index at version 0 (measured in #1285).
-const PRO_X_2_SIDETONE_INDEX: u8 = 7;
 
 /// The feature a headset sets its sidetone through.
 enum SidetoneControl {
@@ -157,14 +153,6 @@ async fn open_sidetone_control(
     channel: &Arc<HidppChannel>,
     index: u8,
 ) -> Result<SidetoneControl, WriteError> {
-    if channel.product_id == PRO_X_2_PRODUCT_ID {
-        let feature =
-            HeadsetAudioSidetoneFeature::new(Arc::clone(channel), index, PRO_X_2_SIDETONE_INDEX);
-        return Ok(SidetoneControl::HeadsetAudio {
-            feature: Arc::new(feature),
-            version: 0,
-        });
-    }
     let mut device = Device::new(Arc::clone(channel), index)
         .await
         .map_err(|_| WriteError::DeviceUnreachable { index })?;

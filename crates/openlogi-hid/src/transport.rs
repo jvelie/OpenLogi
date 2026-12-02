@@ -281,6 +281,86 @@ const HIDPP_LONG_COLLECTIONS: [(u16, u16, bool); 5] = [
     (0xffa0, 0x0001, true),
 ];
 
+/// Wrap a HID++ long report in the Centurion frame the PRO X 2 LIGHTSPEED
+/// receiver (`046d:0af7`) accepts on its `0xFFA0` collection.
+///
+/// Every request goes through the receiver's bridge (feature index `0x03`,
+/// function 1) to the headset, the device OpenLogi addresses. That includes
+/// the headset's root (`0x00`) and FeatureSet: a root lookup sent to the
+/// receiver itself reaches the receiver's own feature table, which has no
+/// headset features and answers `LogitechInternal` (measured on a PRO X 2).
+pub(crate) fn centurion_frame(
+    src: &[u8],
+) -> Result<[u8; 64], Box<dyn std::error::Error + Send + Sync>> {
+    let mut frame = [0_u8; 64];
+    let payload = src.get(2..).unwrap_or_default();
+    let feature_index = payload.first().copied().unwrap_or_default();
+    let function = payload.get(1).copied().unwrap_or_default();
+    let params = payload.get(2..).unwrap_or_default();
+    // The bridged message: an empty byte, the feature index, the function,
+    // then the parameters.
+    let sub_length = 3 + params.len();
+    let frame_length = 5 + sub_length;
+    if frame_length > 63 {
+        return Err("Centurion frame exceeds report size".into());
+    }
+    frame[0] = 0x51;
+    frame[1] = u8::try_from(frame_length)?;
+    frame[3] = 0x03;
+    frame[4] = 0x1d;
+    frame[5] = u8::try_from(sub_length >> 8)? & 0x0f;
+    frame[6] = u8::try_from(sub_length & 0xff)?;
+    frame[8] = feature_index;
+    frame[9] = function;
+    frame[10..10 + params.len()].copy_from_slice(params);
+    Ok(frame)
+}
+
+/// Rewrite the PRO X 2 headset's Centurion dialect of the root and
+/// FeatureSet replies into HID++ 2.0, in a report [`centurion_frame`]'s reply
+/// was unwrapped into (`[report id, device index, feature index, function,
+/// params..]`). All three differences were measured on a PRO X 2 LIGHTSPEED;
+/// no spec covers them.
+///
+/// - Root `getFeature` (`0x00`, function 0) for an absent feature ID answers
+///   error `0x05` (`LogitechInternal`) instead of feature index 0. Left as
+///   is, every probe for an optional feature reads as a hard failure.
+/// - FeatureSet (always at index 1 on this headset) `getCount` (function 0)
+///   counts the root too, one more than HID++ 2.0, whose count excludes it.
+/// - FeatureSet `getFeatureId` (function 1) answers with an entry count and
+///   then every entry from the requested index on, four bytes each, where
+///   HID++ 2.0 answers with the requested entry alone.
+pub(crate) fn normalize_centurion_reply(buf: &mut [u8]) {
+    const ERROR_FEATURE: u8 = 0xff;
+    const LOGITECH_INTERNAL: u8 = 0x05;
+    const FEATURE_SET_INDEX: u8 = 0x01;
+    match buf {
+        [
+            _,
+            _,
+            ERROR_FEATURE,
+            0x00,
+            function,
+            LOGITECH_INTERNAL,
+            rest @ ..,
+        ] if *function >> 4 == 0 => {
+            let function = *function;
+            rest.fill(0);
+            buf[2..6].copy_from_slice(&[0x00, function, 0x00, 0x00]);
+        }
+        [_, _, FEATURE_SET_INDEX, function, count, ..] if *function >> 4 == 0 => {
+            *count = count.saturating_sub(1);
+        }
+        [_, _, FEATURE_SET_INDEX, function, params @ ..]
+            if *function >> 4 == 1 && params.len() > 4 =>
+        {
+            params.copy_within(1..5, 0);
+            params[4..].fill(0);
+        }
+        _ => {}
+    }
+}
+
 /// Whether `(usage_page, usage_id)` is one of the HID++ long-report collections.
 fn is_hidpp_long_collection(usage_page: u16, usage_id: u16) -> bool {
     HIDPP_LONG_COLLECTIONS
@@ -778,33 +858,7 @@ impl RawHidChannel for AsyncHidChannel {
         let mut w = self.writer.lock().await;
         self.device_io.ensure_allowed()?;
         if self.info.product_id == 0x0af7 {
-            let mut frame = [0_u8; 64];
-            frame[0] = 0x51;
-            let payload = src.get(2..).unwrap_or_default();
-            let feature_index = payload.first().copied().unwrap_or_default();
-            if feature_index >= 4 {
-                let sub_function = payload.get(1).copied().unwrap_or_default();
-                let params = payload.get(2..).unwrap_or_default();
-                let sub_length = 3 + params.len();
-                let frame_length = 5 + sub_length;
-                if frame_length > 63 || 10 + params.len() > frame.len() {
-                    return Err("Centurion frame exceeds report size".into());
-                }
-                frame[1] = u8::try_from(frame_length)?;
-                frame[3] = 0x03;
-                frame[4] = 0x1d;
-                frame[5] = u8::try_from(sub_length >> 8)? & 0x0f;
-                frame[6] = u8::try_from(sub_length & 0xff)?;
-                frame[8] = feature_index;
-                frame[9] = sub_function;
-                frame[10..10 + params.len()].copy_from_slice(params);
-            } else {
-                if payload.len() + 1 > 63 || 3 + payload.len() > frame.len() {
-                    return Err("Centurion frame exceeds report size".into());
-                }
-                frame[1] = u8::try_from(payload.len() + 1)?;
-                frame[3..3 + payload.len()].copy_from_slice(payload);
-            }
+            let frame = centurion_frame(src)?;
             return match w.write_output_report(&frame).await {
                 Ok(()) => Ok(src.len()),
                 Err(error) => {
@@ -867,6 +921,7 @@ impl RawHidChannel for AsyncHidChannel {
                     buf[1] = 0xff;
                     buf[2..2 + copy_len].copy_from_slice(&hidpp_payload[..copy_len]);
                     buf[2 + copy_len..].fill(0);
+                    normalize_centurion_reply(buf);
                     return Ok(20);
                 }
             }

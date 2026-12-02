@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 #[cfg(not(target_os = "windows"))]
 use std::error::Error;
 use std::ops::RangeInclusive;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
 
 #[cfg(not(target_os = "windows"))]
@@ -314,6 +314,64 @@ pub(crate) fn centurion_frame(
     frame[9] = function;
     frame[10..10 + params.len()].copy_from_slice(params);
     Ok(frame)
+}
+
+/// The Centurion bridge to the PRO X 2 LIGHTSPEED headset: frames each
+/// request with [`centurion_frame`] and turns each reply back into HID++.
+///
+/// It remembers the last request it bridged, because the receiver answers a
+/// request it could not deliver (the headset is off) with an error from the
+/// bridge itself that does not say which request failed.
+#[derive(Debug, Default)]
+pub(crate) struct CenturionBridge {
+    /// The feature index and function byte of the last bridged request.
+    pending: AtomicU16,
+}
+
+impl CenturionBridge {
+    /// Frame `src` for the receiver and remember it as the pending request.
+    pub(crate) fn frame(
+        &self,
+        src: &[u8],
+    ) -> Result<[u8; 64], Box<dyn std::error::Error + Send + Sync>> {
+        let frame = centurion_frame(src)?;
+        self.pending
+            .store(u16::from_be_bytes([frame[8], frame[9]]), Ordering::Relaxed);
+        Ok(frame)
+    }
+
+    /// Turn an unwrapped reply in `buf` into HID++ and return its report
+    /// length.
+    ///
+    /// A bridge error (measured: code `0x0B` while the headset is off) is
+    /// answered as the HID++ 1.0 resource error a receiver gives for a paired
+    /// device it cannot reach, addressed to the pending request. Without it
+    /// the request would wait out its full timeout. With requests overlapping,
+    /// the error goes to the latest one and the others time out as before.
+    pub(crate) fn normalize(&self, buf: &mut [u8]) -> usize {
+        const BRIDGE_INDEX: u8 = 0x03;
+        const HIDPP10_ERROR: u8 = 0x8f;
+        const RESOURCE_ERROR: u8 = 0x09;
+        if let [_, _, 0xff, BRIDGE_INDEX, function, ..] = buf
+            && *function >> 4 == 1
+            && buf.len() >= hidpp::channel::SHORT_REPORT_LENGTH
+        {
+            let [index, function] = self.pending.load(Ordering::Relaxed).to_be_bytes();
+            buf[..7].copy_from_slice(&[
+                hidpp::channel::SHORT_REPORT_ID,
+                0xff,
+                HIDPP10_ERROR,
+                index,
+                function,
+                RESOURCE_ERROR,
+                0x00,
+            ]);
+            buf[7..].fill(0);
+            return hidpp::channel::SHORT_REPORT_LENGTH;
+        }
+        normalize_centurion_reply(buf);
+        hidpp::channel::LONG_REPORT_LENGTH
+    }
 }
 
 /// Rewrite the PRO X 2 headset's Centurion dialect of the root and
@@ -814,6 +872,8 @@ pub(crate) struct AsyncHidChannel {
     /// peripheral on macOS). Reported via `supports_short_long_hidpp` so the
     /// `hidpp` channel up-converts outgoing short messages to long.
     long_only: bool,
+    /// The PRO X 2 receiver's bridge, used only for `046d:0af7`.
+    centurion: CenturionBridge,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -832,6 +892,7 @@ impl AsyncHidChannel {
             connected: AtomicBool::new(true),
             device_io,
             long_only,
+            centurion: CenturionBridge::default(),
         }
     }
 
@@ -858,7 +919,7 @@ impl RawHidChannel for AsyncHidChannel {
         let mut w = self.writer.lock().await;
         self.device_io.ensure_allowed()?;
         if self.info.product_id == 0x0af7 {
-            let frame = centurion_frame(src)?;
+            let frame = self.centurion.frame(src)?;
             return match w.write_output_report(&frame).await {
                 Ok(()) => Ok(src.len()),
                 Err(error) => {
@@ -921,8 +982,7 @@ impl RawHidChannel for AsyncHidChannel {
                     buf[1] = 0xff;
                     buf[2..2 + copy_len].copy_from_slice(&hidpp_payload[..copy_len]);
                     buf[2 + copy_len..].fill(0);
-                    normalize_centurion_reply(buf);
-                    return Ok(20);
+                    return Ok(self.centurion.normalize(buf));
                 }
             }
             r.read_input_report(buf).await

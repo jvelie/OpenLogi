@@ -317,6 +317,8 @@ pub(super) struct WindowsHidppChannel {
     /// fires for a cabled device whose receiver keeps the HID node enumerated.
     connected: AtomicBool,
     device_io: DeviceIoGate,
+    /// The PRO X 2 receiver's bridge, used only for `046d:0af7`.
+    centurion: super::CenturionBridge,
 }
 
 #[cfg(target_os = "windows")]
@@ -371,6 +373,7 @@ impl WindowsHidppChannel {
             read_turn: AtomicUsize::new(0),
             connected: AtomicBool::new(true),
             device_io,
+            centurion: super::CenturionBridge::default(),
         })
     }
 
@@ -546,7 +549,7 @@ impl RawHidChannel for WindowsHidppChannel {
         self.device_io.ensure_allowed()?;
 
         if self.info.product_id == 0x0af7 {
-            let frame = super::centurion_frame(src)?;
+            let frame = self.centurion.frame(src)?;
 
             let result = self.long.writer.write_report(&frame).await;
             if let Err(error) = &result
@@ -611,8 +614,7 @@ impl RawHidChannel for WindowsHidppChannel {
                 buf[1] = 0xff;
                 buf[2..2 + copy_len].copy_from_slice(&hidpp_payload[..copy_len]);
                 buf[2 + copy_len..].fill(0);
-                super::normalize_centurion_reply(buf);
-                return Ok(20);
+                return Ok(self.centurion.normalize(buf));
             }
         }
         // Every scratch buffer in `read_first` is sized like `buf`, which the

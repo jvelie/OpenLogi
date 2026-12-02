@@ -11,7 +11,7 @@ fn matches_usb_ble_and_keyboard_hidpp_collections() {
 }
 
 /// The MX Creative Keypad's only HID++ collection (0xff43 / 0x1a02) must make
-/// its node a candidate â€” without the table entry it is never opened.
+/// its node a candidate — without the table entry it is never opened.
 #[test]
 fn wired_keypad_collection_is_a_hidpp_candidate() {
     assert!(is_hidpp_candidate(0x046d, 0xc354, 0xff43, 0x1a02, false));
@@ -27,7 +27,7 @@ fn litra_ble_collection_is_not_a_hidpp_candidate() {
 
 #[test]
 fn only_ble_collection_is_long_only() {
-    assert!(is_long_only_collection(0xff43, 0x0202)); // BLE-direct â†’ short-unsupported
+    assert!(is_long_only_collection(0xff43, 0x0202)); // BLE-direct → short-unsupported
     assert!(!is_long_only_collection(0xff00, 0x0002)); // USB / receiver carries both reports
     assert!(!is_long_only_collection(0xff43, 0x0602)); // wired G-series keyboard carries both
     assert!(!is_long_only_collection(0xff43, 0x1a02)); // wired MX Creative Keypad carries both
@@ -216,7 +216,7 @@ fn an_undeliverable_request_fails_as_an_unreachable_device() {
     // Measured while the headset is off: the bridge's own error, code 0x0b.
     let mut reply = [0_u8; 20];
     reply[..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x03, 0x1d, 0x0b]);
-    assert_eq!(bridge.normalize(&mut reply), 7);
+    assert_eq!(bridge.normalize(&mut reply, false), 7);
     assert_eq!(&reply[..7], &[0x10, 0xff, 0x8f, 0x00, 0x1a, 0x09, 0x00]);
 }
 
@@ -226,6 +226,19 @@ fn a_delivered_reply_keeps_its_long_report() {
     bridge.frame(&ROOT_GET_FEATURE_0104).expect("fits a report");
     let mut reply = [0_u8; 20];
     reply[..7].copy_from_slice(&[0x11, 0xff, 0x00, 0x0a, 0x04, 0x00, 0x02]);
-    assert_eq!(bridge.normalize(&mut reply), 20);
+    assert_eq!(bridge.normalize(&mut reply, true), 20);
     assert_eq!(&reply[..7], &[0x11, 0xff, 0x00, 0x0a, 0x04, 0x00, 0x02]);
+}
+
+#[test]
+fn a_headset_error_from_its_index_3_is_not_taken_for_the_bridge() {
+    let bridge = CenturionBridge::default();
+    bridge.frame(&ROOT_GET_FEATURE_0104).expect("fits a report");
+    // The headset's own feature at index 3 failing function 1 unwraps to the
+    // same bytes as the receiver's bridge error, but arrived bridged.
+    let mut reply = [0_u8; 20];
+    reply[..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x03, 0x1d, 0x0b]);
+    let before = reply;
+    assert_eq!(bridge.normalize(&mut reply, true), 20);
+    assert_eq!(reply, before);
 }

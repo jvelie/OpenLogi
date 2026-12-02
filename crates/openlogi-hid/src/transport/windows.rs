@@ -274,34 +274,7 @@ impl RawHidChannel for WindowsHidppChannel {
         self.device_io.ensure_allowed()?;
 
         if self.info.product_id == 0x0af7 {
-            let mut frame = [0_u8; 64];
-            frame[0] = 0x51;
-            let payload = src.get(2..).unwrap_or_default();
-            let feature_index = payload.first().copied().unwrap_or_default();
-
-            if feature_index >= 4 {
-                let sub_function = payload.get(1).copied().unwrap_or_default();
-                let params = payload.get(2..).unwrap_or_default();
-                let sub_length = 3 + params.len();
-                let frame_length = 5 + sub_length;
-                if frame_length > 63 || 10 + params.len() > frame.len() {
-                    return Err("Centurion frame exceeds report size".into());
-                }
-                frame[1] = u8::try_from(frame_length)?;
-                frame[3] = 0x03;
-                frame[4] = 0x1d;
-                frame[5] = u8::try_from(sub_length >> 8)? & 0x0f;
-                frame[6] = u8::try_from(sub_length & 0xff)?;
-                frame[8] = feature_index;
-                frame[9] = sub_function;
-                frame[10..10 + params.len()].copy_from_slice(params);
-            } else {
-                if payload.len() + 1 > 63 || 3 + payload.len() > frame.len() {
-                    return Err("Centurion frame exceeds report size".into());
-                }
-                frame[1] = u8::try_from(payload.len() + 1)?;
-                frame[3..3 + payload.len()].copy_from_slice(payload);
-            }
+            let frame = super::centurion_frame(src)?;
 
             let result = self.long.write_report(&frame).await;
             if let Err(error) = &result
@@ -405,6 +378,7 @@ impl RawHidChannel for WindowsHidppChannel {
                 buf[1] = 0xff;
                 buf[2..2 + copy_len].copy_from_slice(&hidpp_payload[..copy_len]);
                 buf[2 + copy_len..].fill(0);
+                super::normalize_centurion_reply(buf);
                 return Ok(20);
             }
         }

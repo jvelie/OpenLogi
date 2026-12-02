@@ -205,3 +205,27 @@ fn a_feature_set_entry_list_reads_as_its_first_entry() {
     assert_eq!(&reply[2..8], &[0x01, 0x1a, 0x01, 0x04, 0x00, 0x02]);
     assert!(reply[8..].iter().all(|&b| b == 0));
 }
+
+#[test]
+fn an_undeliverable_request_fails_as_an_unreachable_device() {
+    let bridge = CenturionBridge::default();
+    // The protocol ping: root (0x00), function 1, software id 0xa.
+    let mut ping = [0_u8; 20];
+    ping[..4].copy_from_slice(&[0x11, 0xff, 0x00, 0x1a]);
+    bridge.frame(&ping).expect("fits a report");
+    // Measured while the headset is off: the bridge's own error, code 0x0b.
+    let mut reply = [0_u8; 20];
+    reply[..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x03, 0x1d, 0x0b]);
+    assert_eq!(bridge.normalize(&mut reply), 7);
+    assert_eq!(&reply[..7], &[0x10, 0xff, 0x8f, 0x00, 0x1a, 0x09, 0x00]);
+}
+
+#[test]
+fn a_delivered_reply_keeps_its_long_report() {
+    let bridge = CenturionBridge::default();
+    bridge.frame(&ROOT_GET_FEATURE_0104).expect("fits a report");
+    let mut reply = [0_u8; 20];
+    reply[..7].copy_from_slice(&[0x11, 0xff, 0x00, 0x0a, 0x04, 0x00, 0x02]);
+    assert_eq!(bridge.normalize(&mut reply), 20);
+    assert_eq!(&reply[..7], &[0x11, 0xff, 0x00, 0x0a, 0x04, 0x00, 0x02]);
+}

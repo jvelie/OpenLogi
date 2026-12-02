@@ -194,7 +194,9 @@ fn assemble_centurion_headset_probe(
     settings_revision: u64,
 ) -> NodeProbe {
     let capabilities = probe.capabilities();
-    let walk_succeeded = capabilities.is_some() && probe.refresh == Refresh::Answered;
+    // An unlinked answer is an answer too: the receiver said the headset is
+    // off, which is authoritative even before any walk of its features.
+    let answered = probe.refresh == Refresh::Answered && (capabilities.is_some() || probe.unlinked);
     let inventory = DeviceInventory {
         receiver: ReceiverInfo {
             name: "PRO X 2 LIGHTSPEED Wireless Gaming Headset".to_string(),
@@ -231,7 +233,7 @@ fn assemble_centurion_headset_probe(
     };
     NodeProbe {
         inventory: Some(inventory),
-        verdict: ProbeVerdict::healthy_when(walk_succeeded),
+        verdict: ProbeVerdict::healthy_when(answered),
         outcomes: vec![outcome],
     }
 }
@@ -294,5 +296,21 @@ mod tests {
             result.inventory.unwrap().paired[0].model_info,
             Some(reported)
         );
+    }
+
+    #[test]
+    fn an_unlinked_headset_is_an_answered_offline_probe() {
+        // The receiver answered that the headset is off: no feature walk, but
+        // an authoritative answer, so it is healthy and offline rather than a
+        // failed probe whose last-good (online) inventory would be replayed.
+        let probe = ProbedFeatures {
+            unlinked: true,
+            ..ProbedFeatures::default()
+        };
+        let result = assemble_centurion_headset_probe(&info(), probe, CacheOutcome::Unkeyed, 0);
+        assert_eq!(result.verdict, ProbeVerdict::Healthy { complete: true });
+        let headset = result.inventory.unwrap().paired.remove(0);
+        assert!(!headset.online);
+        assert!(headset.battery.is_none());
     }
 }

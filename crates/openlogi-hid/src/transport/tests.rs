@@ -242,3 +242,17 @@ fn a_headset_error_from_its_index_3_is_not_taken_for_the_bridge() {
     assert_eq!(bridge.normalize(&mut reply, true), 20);
     assert_eq!(reply, before);
 }
+
+#[test]
+fn an_undeliverable_feature_call_fails_as_logitech_internal() {
+    let bridge = CenturionBridge::default();
+    // CenturionBatterySoc (index 4), function 0, software id 0xa.
+    let mut read = [0_u8; 20];
+    read[..4].copy_from_slice(&[0x11, 0xff, 0x04, 0x0a]);
+    bridge.frame(&read).expect("fits a report");
+    let mut reply = [0_u8; 20];
+    reply[..6].copy_from_slice(&[0x11, 0xff, 0xff, 0x03, 0x1d, 0x0b]);
+    assert_eq!(bridge.normalize(&mut reply, false), 20);
+    assert_eq!(&reply[..6], &[0x11, 0xff, 0xff, 0x04, 0x0a, 0x05]);
+    assert!(reply[6..].iter().all(|&b| b == 0));
+}

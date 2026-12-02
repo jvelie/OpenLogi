@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 use tracing::debug;
 
+use crate::channel::route::DIRECT_DEVICE_INDEX;
 use crate::host_lock::ReceiverRegisterPhase;
 use crate::reprog_controls::{BACK_CIDS, DPI_MODE_SHIFT_CIDS, FORWARD_CIDS};
 use crate::write::{force_button_is_changeable, panel_button};
@@ -280,23 +281,28 @@ pub(super) async fn read_battery(
             .map(charge_register_battery_info),
         BatteryProbe::Centurion(feature_index) => {
             let feature = CenturionBatterySocFeature::new(Arc::clone(channel), slot, feature_index);
-            feature
-                .get_battery_info()
-                .await
-                .ok()
-                .map(|info| BatteryInfo {
-                    percentage: Some(info.percentage),
-                    level: legacy_battery_level_from_percentage(info.percentage),
-                    status: match info.status {
-                        CenturionChargingStatus::Discharging => {
-                            openlogi_core::device::BatteryStatus::Discharging
-                        }
-                        CenturionChargingStatus::Recharging => {
-                            openlogi_core::device::BatteryStatus::Charging
-                        }
-                        CenturionChargingStatus::Full => openlogi_core::device::BatteryStatus::Full,
-                    },
-                })
+            match feature.get_battery_info().await {
+                // The receiver answers this for a headset that is off, as
+                // headset dongles do for `0x1F20` (see `AdcMeasurement`).
+                Err(Hidpp20Error::Feature(ErrorType::LogitechInternal)) => {
+                    return BatteryRead::Unlinked;
+                }
+                reading => reading,
+            }
+            .ok()
+            .map(|info| BatteryInfo {
+                percentage: Some(info.percentage),
+                level: legacy_battery_level_from_percentage(info.percentage),
+                status: match info.status {
+                    CenturionChargingStatus::Discharging => {
+                        openlogi_core::device::BatteryStatus::Discharging
+                    }
+                    CenturionChargingStatus::Recharging => {
+                        openlogi_core::device::BatteryStatus::Charging
+                    }
+                    CenturionChargingStatus::Full => openlogi_core::device::BatteryStatus::Full,
+                },
+            })
         }
     };
     reading.map_or(BatteryRead::Unavailable, BatteryRead::Reading)
@@ -408,6 +414,13 @@ pub(super) async fn probe_features(
         Err(DeviceError::UnsupportedProtocolVersion) => {
             probe_hidpp10_held(channel, slot, registers).await
         }
+        Err(DeviceError::DeviceNotFound) if slot == DIRECT_DEVICE_INDEX => {
+            debug!(
+                slot,
+                "direct device answered its ping as unreachable — unlinked"
+            );
+            unlinked()
+        }
         Err(e) => {
             debug!(slot, error = ?e, "Device::new failed");
             unanswered()
@@ -427,6 +440,11 @@ pub(super) enum Refreshed {
     /// The device answered the ping, so its channel delivers replies. The
     /// probe after the ping is `None` when it ran past its budget.
     Answered(Option<FeatureProbe>),
+    /// A direct device's ping was answered, with an error saying no device
+    /// is there: a dongle whose device is off or out of range, such as the
+    /// PRO X 2 LIGHTSPEED receiver with its headset off. The channel works;
+    /// the device behind it is unlinked.
+    Unlinked,
 }
 
 /// [`probe_features`] for a device the cache already knows, with the work
@@ -457,6 +475,13 @@ pub(super) async fn refresh_features(
         }
         Err(DeviceError::UnsupportedProtocolVersion) => {
             timeout(walk_budget, probe_hidpp10_held(channel, slot, registers)).await
+        }
+        Err(DeviceError::DeviceNotFound) if slot == DIRECT_DEVICE_INDEX => {
+            debug!(
+                slot,
+                "direct device answered its ping as unreachable — unlinked"
+            );
+            return Refreshed::Unlinked;
         }
         Err(e) => {
             debug!(slot, error = ?e, "Device::new failed");
@@ -489,6 +514,19 @@ async fn probe_hidpp10_held(
         );
         unanswered()
     }
+}
+
+/// The probe of a direct device whose ping was answered as unreachable: an
+/// answer, so the channel is healthy, but nothing about the device behind it.
+fn unlinked() -> FeatureProbe {
+    (
+        ProbedFeatures {
+            unlinked: true,
+            ..ProbedFeatures::default()
+        },
+        None,
+        EventFeatureIndices::default(),
+    )
 }
 
 /// The probe of a device that gave no usable answer.
@@ -897,6 +935,46 @@ mod tests {
         let channel = scripted_channel(raw).await;
         let refreshed = refresh_features(&channel, 0xff, None, None, Duration::from_secs(8)).await;
         assert!(matches!(refreshed, Refreshed::Unreachable));
+    }
+
+    /// A direct device's ping answered with HID++ 1.0 resource error `0x09`:
+    /// what the PRO X 2 LIGHTSPEED transport reports for a headset that is off.
+    fn unreachable_ping(request: &[u8]) -> Option<Vec<u8>> {
+        (request[2] == 0x00 && request[3] >> 4 == 1).then(|| register_error(request, 0x09))
+    }
+
+    #[tokio::test]
+    async fn a_direct_ping_answered_as_unreachable_is_unlinked() {
+        let (raw, _) = ScriptedRawHidChannel::with_responder(unreachable_ping);
+        let channel = scripted_channel(raw).await;
+        let refreshed = refresh_features(&channel, 0xff, None, None, Duration::from_secs(1)).await;
+        assert!(matches!(refreshed, Refreshed::Unlinked));
+        let (probe, battery, _) = probe_features(&channel, 0xff, None, None).await;
+        assert!(probe.unlinked, "an answered ping is a live answer");
+        assert!(!probe.completed(), "but nothing about the device itself");
+        assert!(battery.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_receiver_slot_ping_answered_as_unreachable_stays_unreachable() {
+        // A receiver slot's link state comes from the receiver, not the ping.
+        let (raw, _) = ScriptedRawHidChannel::with_responder(unreachable_ping);
+        let channel = scripted_channel(raw).await;
+        let refreshed = refresh_features(&channel, 0x01, None, None, Duration::from_secs(1)).await;
+        assert!(matches!(refreshed, Refreshed::Unreachable));
+    }
+
+    #[tokio::test]
+    async fn a_centurion_battery_answering_logitech_internal_is_unlinked() {
+        let (raw, _) = ScriptedRawHidChannel::with_dynamic_responder(|request| {
+            assert_eq!((request[2], request[3] >> 4), (4, 0));
+            Some(feature_error(request, 0x05))
+        });
+        let channel = scripted_channel(raw).await;
+        assert_eq!(
+            read_battery(&channel, 0xff, BatteryProbe::Centurion(4), None).await,
+            BatteryRead::Unlinked
+        );
     }
 
     /// A HID++ 1.0 mouse at slot 1 with register `0x07` (a Performance MX, per
